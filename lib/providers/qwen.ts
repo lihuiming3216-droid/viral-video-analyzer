@@ -13,6 +13,8 @@ export const TRANSCRIPT_TRANSLATION_PROMPT_SLUG = "transcript_translation";
 export const DEFAULT_TRANSCRIPT_TRANSLATION_TEMPLATE = '把下面 TokScript 提供的完整口播原文翻译成自然、准确、完整的简体中文。只返回 JSON，不要解释：{"translationZh":""}。不要删减、总结、补写。原文：{{TRANSCRIPT_JSON}}';
 
 export const SEGMENT_TRANSLATION_PROMPT_SLUG = "segment_translation";
+/** Fallback used only when the editable template's plain list comes back with the wrong count. */
+const KEYED_SEGMENT_TRANSLATION_TEMPLATE = '下面是按时间顺序切开的口播字幕片段，每段有编号 id。很多片段只是半句话，请逐段单独翻译成自然、准确的简体中文：每个 id 都必须返回一条，不要合并、拆分或跳过；半句话就只翻译这半句，可以不成完整句子。只返回 JSON，不要解释：{"translations":[{"id":1,"zh":"第1段中文"},{"id":2,"zh":"第2段中文"}]}。字幕片段（JSON数组）：{{SEGMENTS_JSON}}';
 export const DEFAULT_SEGMENT_TRANSLATION_TEMPLATE = '把下面 TokScript 提供的分段口播原文逐段翻译成自然、准确的简体中文，用于生成双语字幕。严格保持原有分段顺序和数量，不要合并、拆分或跳过任何一段。只返回 JSON，不要解释：{"translations":["第1段中文", "第2段中文"]}。分段原文（JSON数组，每一项是一段的原文文本，按顺序排列）：{{SEGMENTS_JSON}}';
 
 const MAX_INLINE_VIDEO_BYTES = 6 * 1024 * 1024;
@@ -371,7 +373,12 @@ async function requestTranslation<T>(prompt: string, maxTokens: number, validate
       if (signal?.aborted) throw signal.reason;
       const retryable = !response || response.ok || response.status === 408 || response.status === 429 || response.status >= 500;
       if (attempt >= config.retries || !retryable) {
-        throw new Error(`中文翻译失败${response && !response.ok ? `（HTTP ${response.status}）` : "（网络超时或返回格式无效）"}，已请求${attempt + 1}次；不影响视频文件和视频分析`);
+        // Say which failure it was so the log is actionable. Provider error
+        // bodies are never echoed; only our own validation messages are.
+        const reason = !response ? "（网络超时或连接失败）"
+          : !response.ok ? `（HTTP ${response.status}）`
+          : `（返回内容无效：${Array.from(error instanceof Error ? error.message : "未知").slice(0, 80).join("")}）`;
+        throw new Error(`中文翻译失败${reason}，已请求${attempt + 1}次；不影响视频文件和视频分析`);
       }
     } finally { releaseSlot?.(); }
   }
@@ -423,10 +430,34 @@ export async function translateSegmentsWithQwen(input: {
       "{{SEGMENTS_JSON}}",
       JSON.stringify(segments.map((segment) => segment.text)),
     );
-  return requestTranslation(promptText, 8_000, result => {
-    const translations = Array.isArray(result.translations) ? result.translations.map((value) => String(value ?? "").trim()) : [];
-    if (translations.length !== segments.length || translations.some(value => !value)) {
-      throw new Error(`Qwen 返回的分段翻译数量（${translations.length}）跟原文分段数量（${segments.length}）不一致`);
+  const first = await requestTranslation(promptText, 8_000, result => {
+    if (!Array.isArray(result.translations)) throw new Error("没有 translations 数组");
+    return result.translations.map((value) => String(value ?? "").trim());
+  }, input.signal, input.beforeRequest);
+  if (first.length === segments.length && first.every(Boolean)) return first;
+
+  // TokScript often cuts one sentence into several segments, and the model
+  // tends to merge those fragments, so the plain list comes back shorter and
+  // cannot be re-attached to timestamps. Ask once more with explicit ids and
+  // map each answer back by id. Anything still missing is a hard failure:
+  // a misaligned or invented subtitle line is worse than no subtitle.
+  const keyedPrompt = KEYED_SEGMENT_TRANSLATION_TEMPLATE.replace(
+    "{{SEGMENTS_JSON}}",
+    JSON.stringify(segments.map((segment, index) => ({ id: index + 1, text: segment.text }))),
+  );
+  return requestTranslation(keyedPrompt, 8_000, result => {
+    const byId = new Map<number, string>();
+    for (const item of Array.isArray(result.translations) ? result.translations : []) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const id = Number(row.id);
+      const text = String(row.zh ?? row.translation ?? "").trim();
+      if (Number.isInteger(id) && text && !byId.has(id)) byId.set(id, text);
+    }
+    const translations = segments.map((_, index) => byId.get(index + 1) || "");
+    const missing = translations.filter(value => !value).length;
+    if (missing) {
+      throw new Error(`分段数量不一致（首次 ${first.length}/${segments.length}），按编号补译仍缺 ${missing} 段`);
     }
     return translations;
   }, input.signal, input.beforeRequest);

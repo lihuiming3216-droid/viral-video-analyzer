@@ -37,6 +37,7 @@ services:
       NODE_ENV: production
       NEXT_TELEMETRY_DISABLED: "1"
       PRODUCT_DOC_SYNC_INTERVAL_MS: "20000"
+      MEDIA_RETENTION_DAYS: "1"
       MYSQL_HOST: mysql
       MYSQL_PORT: "3306"
       MYSQL_DATABASE: ${MYSQL_DATABASE:-viral_video_analyzer}

@@ -130,3 +130,43 @@ test("subtitle budget is checked before each actual request, including configure
   assert.equal(reservations,2);
 });
 
+
+test("merged subtitle fragments are repaired by an id-keyed second request, mapped back by id", async () => {
+  const segments = [{ start: 0, end: 1, text: "so the best" }, { start: 1, end: 2, text: "part is" }, { start: 2, end: 3, text: "no wifi" }];
+  const prompts = [];
+  const result = await withMockedFetch(async (_url, init) => {
+    prompts.push(JSON.parse(init.body).messages[0].content[0].text);
+    if (prompts.length === 1) return successfulStream({ result: { translations: ["最棒的是", "不需要无线网"] } });
+    return successfulStream({ result: { translations: [{ id: 3, zh: "不需要无线网" }, { id: 1, zh: "所以最棒的" }, { id: 2, zh: "是" }] } });
+  }, () => qwen.translateSegmentsWithQwen({ segments }));
+  assert.deepEqual(result, ["所以最棒的", "是", "不需要无线网"]);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /"id":2,"text":"part is"/);
+});
+
+test("a correct first answer needs no second request", async () => {
+  let calls = 0;
+  const result = await withMockedFetch(async () => { calls++; return successfulStream({ result: { translations: ["你好"] } }); },
+    () => qwen.translateSegmentsWithQwen({ segments: [{ start: 0, end: 1, text: "hello" }] }));
+  assert.deepEqual(result, ["你好"]);
+  assert.equal(calls, 1);
+});
+
+test("an id-keyed answer that still misses a segment fails with the real reason instead of inventing a line", async () => {
+  let calls = 0;
+  await withMockedFetch(async () => {
+    calls++;
+    return successfulStream({ result: { translations: calls === 1 ? ["一"] : [{ id: 1, zh: "一" }] } });
+  }, () => assert.rejects(
+    qwen.translateSegmentsWithQwen({ segments: [{ start: 0, end: 1, text: "one" }, { start: 1, end: 2, text: "two" }] }),
+    error => { assert.match(error.message, /返回内容无效：分段数量不一致（首次 1\/2），按编号补译仍缺 1 段/); return true; }));
+  assert.equal(calls, 2);
+});
+
+test("the keyed repair request also goes through the durable subtitle budget", async () => {
+  let reservations = 0;
+  const beforeRequest = async () => { if (reservations >= 1) throw Error("durable budget exhausted"); reservations++; };
+  await withMockedFetch(async () => successfulStream({ result: { translations: ["一"] } }), () =>
+    assert.rejects(qwen.translateSegmentsWithQwen({ segments: [{ start: 0, end: 1, text: "one" }, { start: 1, end: 2, text: "two" }], beforeRequest }), /durable budget exhausted/));
+  assert.equal(reservations, 1);
+});

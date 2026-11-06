@@ -123,3 +123,36 @@ test("unstarted handcards recover once; an interrupted handcard is paused withou
     assert.equal(f.events.filter(e=>e==="handcard").length, state === "pending" ? 1 : 0);
   }
 });
+
+test("a just-created row answering 1254607 Data not ready stays pending and succeeds on the next pass", async t => {
+  const f = await fixture(t);
+  f.tasks.get("receipt").created_at = new Date().toISOString();
+  let reads = 0;
+  f.hooks.getBaseRecordFields = async () => {
+    if (++reads === 1) throw Object.assign(Error("Request failed with status code 400"), { response: { status: 400, data: { code: 1254607, msg: "Data not ready, please try again later" } } });
+    return input().fields;
+  };
+  await f.api.runFeishuInboxKind("video");
+  assert.equal(f.tasks.get("receipt").state, "pending");
+  assert.equal(f.receipts.get("receipt").state, "accepted");
+  assert.deepEqual(f.videos, []);
+  await f.api.runFeishuInboxKind("video");
+  assert.equal(f.tasks.get("receipt").state, "completed");
+  assert.equal(f.videos.length, 1);
+});
+
+test("Data not ready only waits a bounded time; an old task still fails instead of retrying forever", async t => {
+  const f = await fixture(t);
+  f.tasks.get("receipt").created_at = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+  f.hooks.getBaseRecordFields = async () => { throw Object.assign(Error("Request failed with status code 400"), { response: { data: { code: 1254607 } } }); };
+  await f.api.runFeishuInboxKind("video");
+  assert.equal(f.tasks.get("receipt").state, "failed");
+});
+
+test("other Feishu 400 errors still fail immediately", async t => {
+  const f = await fixture(t);
+  f.tasks.get("receipt").created_at = new Date().toISOString();
+  f.hooks.getBaseRecordFields = async () => { throw Object.assign(Error("Request failed with status code 400"), { response: { data: { code: 1254045 } } }); };
+  await f.api.runFeishuInboxKind("video");
+  assert.equal(f.tasks.get("receipt").state, "failed");
+});

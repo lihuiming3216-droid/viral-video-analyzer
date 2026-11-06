@@ -16,7 +16,20 @@ import type { FeishuInboxInput } from "@/lib/feishu/inbox-types";
 
 type InboxState = "pending" | "running" | "completed" | "partial" | "failed" | "paused";
 interface InboxRow extends RowDataPacket {
-  id: string; kind: FeishuInboxInput["kind"]; input_cipher: string; state: InboxState;
+  id: string; kind: FeishuInboxInput["kind"]; input_cipher: string; state: InboxState; created_at?: string;
+}
+
+/**
+ * Feishu answers a row that was created a moment ago with HTTP 400 / code
+ * 1254607 "Data not ready, please try again later". It is transient, so a
+ * video task stays pending and the 10-second worker reads the row again,
+ * for a bounded time, instead of failing the user's request outright.
+ */
+const DATA_NOT_READY_GRACE_MS = 10 * 60 * 1_000;
+export function isFeishuDataNotReady(error: unknown) {
+  const response = (error as { response?: { data?: { code?: unknown } } } | null)?.response;
+  if (Number(response?.data?.code) === 1254607) return true;
+  return /\b1254607\b|Data not ready/i.test(error instanceof Error ? error.message : String(error ?? ""));
 }
 
 async function finish(connection: PoolConnection, id: string, state: Exclude<InboxState, "pending" | "running">, message = "") {
@@ -105,6 +118,13 @@ async function processTask(connection: PoolConnection, row: InboxRow) {
     const error = result.productRefreshError || result.writeBackError || "";
     await finish(connection, row.id, error ? "partial" : "completed", error ? safeBackgroundError(error) : "");
   } catch (error) {
+    // Only video tasks: they make no paid or external write before
+    // materialization, so reading the row again cannot repeat anything.
+    const age = Date.now() - Date.parse(String(row.created_at || ""));
+    if (row.kind === "video" && isFeishuDataNotReady(error) && age >= 0 && age < DATA_NOT_READY_GRACE_MS) {
+      console.warn(`[feishu-inbox] 飞书行数据尚未就绪，稍后重试 task=${row.id.slice(0, 12)}`);
+      return;
+    }
     await finish(connection, row.id, "failed", safeBackgroundError(error));
   }
 }
@@ -131,7 +151,7 @@ export async function runFeishuInboxKind(kind: FeishuInboxInput["kind"]) {
     acquired = Number(locks[0].acquired) === 1;
     if (!acquired) return;
     const [rows] = await connection.execute<InboxRow[]>(
-      "SELECT id,kind,input_cipher,state FROM feishu_inbox_tasks WHERE kind=? AND state IN ('pending','running') ORDER BY created_at,id LIMIT 10", [kind],
+      "SELECT id,kind,input_cipher,state,created_at FROM feishu_inbox_tasks WHERE kind=? AND state IN ('pending','running') ORDER BY created_at,id LIMIT 10", [kind],
     );
     for (const row of rows) await processTask(connection, row);
   } catch (error) {

@@ -114,3 +114,39 @@ test("Doubao uses a separate header and secret without changing the existing Fei
   assert.equal(shared.doubaoAutomationAuth(request({ "x-feishu-automation-secret": "isolated-doubao-secret" })), false);
   assert.equal(shared.automationAuth(request({ "x-feishu-automation-secret": "isolated-doubao-secret" }), {}), false);
 });
+
+test("audio subtitle answers Feishu at once, finishes in the background, and runs one job per row at a time", async t => {
+  const before = process.env.FEISHU_SUBTITLE_BRIDGE_SECRET;
+  t.after(() => { if (before === undefined) delete process.env.FEISHU_SUBTITLE_BRIDGE_SECRET; else process.env.FEISHU_SUBTITLE_BRIDGE_SECRET = before; delete globalThis.__audioSubtitleInFlight; delete globalThis.__auditAfter; delete globalThis.__auditSubtitle; });
+  delete globalThis.__audioSubtitleInFlight;
+  const url = code => `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`;
+  const compile = text => ts.transpileModule(text, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText.replace('import "server-only";', "");
+  const shared = url(compile(await readFile(new URL("../lib/feishu/webhook-shared.ts", import.meta.url), "utf8")));
+  const business = url("export const runSubtitleBridgeAudioSubtitle = input => globalThis.__auditSubtitle(input);");
+  const nextServer = await import("next/server.js");
+  const nextStub = url(`export { NextRequest, NextResponse } from ${JSON.stringify(import.meta.resolve("next/server.js"))}; export const after = task => globalThis.__auditAfter.push(task);`);
+  const code = compile(await readFile(new URL("../app/feishu/subtitle/route.ts", import.meta.url), "utf8"))
+    .replaceAll('"@/lib/feishu/webhook-shared"', JSON.stringify(shared))
+    .replaceAll('"@/lib/feishu/automation"', JSON.stringify(business))
+    .replaceAll('"next/server"', JSON.stringify(nextStub));
+  const route = await import(url(code));
+  process.env.FEISHU_SUBTITLE_BRIDGE_SECRET = "isolated-fixture";
+  globalThis.__auditAfter = [];
+  const calls = [];
+  let release;
+  globalThis.__auditSubtitle = input => { calls.push(input); return new Promise(resolve => { release = resolve; }); };
+  const body = { app_token: "app", table_id: "tbl", record_id: "rec", audio_field: "配音文件", subtitle_field: "音频字幕" };
+  const request = () => new nextServer.NextRequest("https://fixture.example/feishu/subtitle", { method: "POST", headers: { "content-type": "application/json", "x-subtitle-secret": "isolated-fixture" }, body: JSON.stringify(body) });
+  const first = await route.POST(request());
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).accepted, true);
+  assert.equal(calls.length, 0, "the paid work has not started before the response");
+  const running = globalThis.__auditAfter.shift()();
+  assert.equal(calls.length, 1);
+  const duplicate = await route.POST(request());
+  assert.equal(duplicate.status, 200);
+  assert.equal(globalThis.__auditAfter.length, 0, "a retried request for the same row does not start a second job");
+  release(); await running;
+  await route.POST(request());
+  assert.equal(globalThis.__auditAfter.length, 1, "once finished, the row can be processed again");
+});

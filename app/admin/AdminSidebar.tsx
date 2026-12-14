@@ -28,17 +28,6 @@ const NAV_ITEMS = [
     ),
   },
   {
-    href: "/admin/products",
-    label: "产品与手卡",
-    icon: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-        <path d="M12 3l8 4.3v9.4L12 21l-8-4.3V7.3L12 3z" />
-        <path d="M4 7.3L12 11.6l8-4.3" />
-        <path d="M12 11.6V21" />
-      </svg>
-    ),
-  },
-  {
     href: "/admin/providers",
     label: "模型与接口",
     icon: (

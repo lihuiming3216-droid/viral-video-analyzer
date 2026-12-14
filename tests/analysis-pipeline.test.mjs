@@ -48,7 +48,6 @@ async function loadAnalysis(hooks) {
     export const prepareLocalVideoForQwen = (...args) => hooks().prepareLocalVideoForQwen(...args);
     export const resolveMediaPath = (...args) => hooks().resolveMediaPath(...args);
     export const validateCompleteVideoForQwen = (...args) => hooks().validateCompleteVideoForQwen(...args);
-    export const syncVideoToProductDocument = (...args) => hooks().syncVideoToProductDocument?.(...args);
     export const deliverEarlyTranscript = async (...args) => hooks().deliverEarlyTranscript?.(...args);
     export const enqueueVideos = (...args) => hooks().enqueueVideos?.(...args);
     export const completeFeishuAutomation = (...args) => hooks().completeFeishuAutomation?.(...args);
@@ -161,7 +160,7 @@ async function pipeline(overrides = {}) {
       for (const [key, value] of Object.entries(patch)) video[aliases[key] || key] = value;
     },
     translateTranscriptWithQwen: async () => "TokScript 中文翻译",
-    syncVideoToProductDocument: async () => deliveries.push({ status: video.status, translation: video.transcriptZh }),
+    completeFeishuAutomation: async () => { deliveries.push({ status: video.status, translation: video.transcriptZh }); },
     enqueueVideos: ids => enqueued.push(...ids),
     ...overrides,
   });
@@ -298,55 +297,3 @@ test("a translation error is durable and does not fail the file and speech resul
   assert.equal(p.video.status,"completed"); assert.equal(p.video.transcriptZh,"");
   assert.doesNotMatch(JSON.stringify(stages),/secret provider body/);
 });
-
-for (const cachedFile of [true, false]) {
-  for (const providerChinese of [true, false]) {
-    test(`handcard skips every video-analysis step and preserves file/translation: cached=${cachedFile}, Chinese=${providerChinese}`, async () => {
-      const stages = [];
-      let fetches = 0, downloads = 0, translations = 0, forbiddenCalls = 0;
-      const forbidden = () => { forbiddenCalls += 1; throw Error("handcards must not enter the analysis pipeline"); };
-      const p = await pipeline({
-        recordVideoStage: (...args) => stages.push(args),
-        fetchTikTok: async (_url, _signal, options) => {
-          fetches += 1;
-          assert.equal(options.includeCover, false);
-          assert.equal(options.timeoutMs, 90_000);
-          return { downloadUrl: "https://cdn.test/video.mp4", transcript: "The TokScript original speech.",
-            transcriptZh: providerChinese ? "TokScript 已返回中文版" : "", coverUrl: "https://cdn.test/unused-cover.jpg", segments: [], stats: {}, raw: {} };
-        },
-        downloadTikTokVideoWithFallback: async input => {
-          downloads += 1;
-          assert.equal(input.requireAudio, true, "keep the existing original audio-track protection");
-          return { relativePath: "pipeline-test/original.mp4", source: "TokScript", failures: [] };
-        },
-        translateTranscriptWithQwen: async ({ transcript }) => {
-          translations += 1;
-          assert.equal(transcript, "The TokScript original speech.");
-          return "TokScript 原口播的中文翻译";
-        },
-        extractVideoAssets: forbidden, prepareLocalVideoForQwen: forbidden,
-        validateCompleteVideoForQwen: forbidden, analyzeVideoWithQwen: forbidden,
-        replaceScenes: forbidden, createSceneClip: forbidden, learnFromVideo: forbidden,
-        downloadMedia: forbidden,
-      });
-      p.video.analysisMode = "product_doc";
-      p.video.summary = "已有历史分析";
-      p.video.analysis_json = '{"summary":"已有历史分析"}';
-      p.video.transcriptZh = cachedFile && providerChinese ? "TokScript 已返回中文版" : "";
-      if (!cachedFile) { p.video.originalPath = ""; p.video.transcriptOriginal = ""; }
-      await p.run();
-      await waitFor(() => p.deliveries.some(d => d.status === "completed" && d.translation));
-      assert.equal(forbiddenCalls, 0);
-      assert.equal(fetches, cachedFile ? 0 : 1);
-      assert.equal(downloads, cachedFile ? 0 : 1);
-      assert.equal(translations, providerChinese ? 0 : 1);
-      assert.equal(p.video.originalPath, "pipeline-test/original.mp4");
-      assert.equal(p.video.summary, "已有历史分析", "retirement must not delete saved historical results");
-      assert.equal(p.video.analysis_json, '{"summary":"已有历史分析"}');
-      assert.equal(p.patches.some(patch => "analysis_json" in patch || "summary" in patch || "score_traffic" in patch), false);
-      assert.ok(stages.some(([, ,stage,state]) => stage === "analysis" && state === "skipped"));
-      assert.equal(stages.some(([, ,stage,state]) => stage === "analysis" && state === "running"), false);
-      assert.deepEqual(p.enqueued, []);
-    });
-  }
-}

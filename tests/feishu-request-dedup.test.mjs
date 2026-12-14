@@ -55,7 +55,7 @@ test("old callers without operation IDs remain compatible and are not falsely de
 });
 
 test("every Base endpoint claims before scheduling work and reports missing operation IDs", async()=>{
-  for(const file of ["automation","task-table","app-actions/handcard","app-actions/video"]){
+  for(const file of ["task-table","app-actions/video"]){
     const code=await read(`app/api/feishu/${file}/route.ts`);
     assert.ok(code.indexOf("const receipt = await claimFeishuRequest")<code.indexOf("after("),file);
     assert.match(code,/receipt\?\.duplicate/);
@@ -64,14 +64,6 @@ test("every Base endpoint claims before scheduling work and reports missing oper
     assert.doesNotMatch(code,/createVideo\(/);
     assert.match(code,/request_id_missing/);
   }
-  const actions=await read("app/admin/products/actions.ts");
-  assert.match(actions,/await requireAdmin\(\)/);
-  assert.match(actions,/confirmOverwrite/);
-  const page=await read("app/admin/products/page.tsx");
-  assert.match(page,/<RefreshCardForm productId=\{product.id\}/);
-  const form=await read("app/admin/products/RefreshCardForm.tsx");
-  assert.match(form,/window.confirm/);
-  assert.match(form,/刷新基础资料/);
 });
 
 test("acknowledged inputs survive without a callback; failed inbox inserts roll back their receipt", async t=>{

@@ -31,44 +31,6 @@ CREATE TABLE IF NOT EXISTS feishu_inbox_tasks (
   INDEX idx_feishu_inbox_updated (state, updated_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
--- A PID is charged at most once automatically, across rows/cards/processes.
--- Requested/failed states are deliberately never recycled on restart/timeout.
--- Raw responses and image bytes live in the persistent private .data directory.
-CREATE TABLE IF NOT EXISTS product_catalog_cache (
-  pid VARCHAR(30) PRIMARY KEY,
-  country CHAR(2) NOT NULL DEFAULT 'us',
-  fetch_state VARCHAR(16) NOT NULL,
-  analysis_state VARCHAR(16) NOT NULL,
-  result_json JSON,
-  error_message VARCHAR(500) NOT NULL DEFAULT '',
-  created_at VARCHAR(32) NOT NULL,
-  updated_at VARCHAR(32) NOT NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-CREATE TABLE IF NOT EXISTS product_catalog_reorganizations (
-  id CHAR(36) PRIMARY KEY,
-  pid VARCHAR(30) NOT NULL,
-  state VARCHAR(16) NOT NULL,
-  error_message VARCHAR(500) NOT NULL DEFAULT '',
-  created_at VARCHAR(32) NOT NULL,
-  updated_at VARCHAR(32) NOT NULL,
-  INDEX idx_catalog_reorganization_pid (pid, state)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
--- Source metadata is separate from the AI-organized facts. This additive table
--- preserves the exact shop/title/description/main-image evidence without
--- changing legacy product rows or treating a model inference as source data.
-CREATE TABLE IF NOT EXISTS product_catalog_metadata (
-  pid VARCHAR(30) PRIMARY KEY,
-  source VARCHAR(32) NOT NULL,
-  title VARCHAR(512) NOT NULL DEFAULT '',
-  shop_name VARCHAR(512) NOT NULL DEFAULT '',
-  description LONGTEXT NOT NULL,
-  main_image_urls_json JSON NOT NULL DEFAULT ('[]'),
-  source_url TEXT NOT NULL,
-  updated_at VARCHAR(32) NOT NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
 -- 时间戳全部沿用原来 SQLite 里 now() 产生的 ISO-8601 字符串（如 2026-08-30T09:57:10.484Z），
 -- 不改存 MySQL 原生 DATETIME，省去时区/格式转换，直接保持和现有业务代码一致。VARCHAR 索引排序
 -- 对定长 ISO-8601 UTC 字符串等价于按时间排序。
@@ -353,48 +315,6 @@ CREATE TABLE IF NOT EXISTS feishu_automation_job_clients (
   PRIMARY KEY (video_id, app_token, table_id, record_id),
   CONSTRAINT fk_feishu_job_client_job FOREIGN KEY (video_id, app_token, table_id, record_id)
     REFERENCES feishu_automation_jobs(video_id, app_token, table_id, record_id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-CREATE TABLE IF NOT EXISTS product_document_video_rows (
-  document_id VARCHAR(191) NOT NULL,
-  link_block_id VARCHAR(191) NOT NULL,
-  product_id VARCHAR(36) NOT NULL,
-  source_url VARCHAR(1024) NOT NULL,
-  video_id VARCHAR(36) NOT NULL UNIQUE,
-  created_at VARCHAR(32) NOT NULL,
-  updated_at VARCHAR(32) NOT NULL,
-  PRIMARY KEY (document_id, link_block_id),
-  CONSTRAINT fk_pdv_rows_product FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
-  CONSTRAINT fk_pdv_rows_video FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE,
-  INDEX idx_pdv_rows_product_url (product_id, source_url(255), updated_at DESC)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-CREATE TABLE IF NOT EXISTS product_document_video_scan_state (
-  document_id VARCHAR(191) PRIMARY KEY,
-  initialized_at VARCHAR(32) NOT NULL,
-  -- 20秒扫描SLA优化（审计12.3节建议）：缓存上次看到的文档 revision_id，没变就跳过整份文档的
-  -- 表格深读（block分页拉取是这个流程里最贵的调用），从而能在同样的API预算下扫更多文档。
-  last_revision_id BIGINT
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-CREATE TABLE IF NOT EXISTS feishu_product_card_mappings (
-  app_token VARCHAR(191) NOT NULL,
-  table_id VARCHAR(191) NOT NULL,
-  record_id VARCHAR(191) NOT NULL,
-  product_id VARCHAR(36),
-  document_id VARCHAR(191),
-  document_url TEXT,
-  last_product_pid VARCHAR(191) NOT NULL DEFAULT '',
-  last_product_url TEXT NOT NULL DEFAULT (''),
-  last_product_name VARCHAR(512) NOT NULL DEFAULT '',
-  managed_product_pid VARCHAR(191) NOT NULL DEFAULT '',
-  created_at VARCHAR(32) NOT NULL,
-  updated_at VARCHAR(32) NOT NULL,
-  PRIMARY KEY (app_token, table_id, record_id),
-  CONSTRAINT fk_fpcm_product FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE SET NULL,
-  INDEX idx_fpcm_document (document_id),
-  INDEX idx_fpcm_product (product_id),
-  INDEX idx_fpcm_pid (last_product_pid)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS feishu_targets (

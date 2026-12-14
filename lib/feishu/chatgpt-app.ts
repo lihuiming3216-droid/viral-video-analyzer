@@ -5,11 +5,10 @@ import { Client, Domain, LoggerLevel } from "@larksuiteoapi/node-sdk";
 import { safeFeishuLogger } from "@/lib/feishu/safe-logger";
 import { feishuHttp } from "@/lib/feishu/http";
 
-export type ChatgptActionKind = "handcard" | "video";
+export type ChatgptActionKind = "video";
 
 const DEFAULT_APP_ID = "cli_aabd673313b85be3";
 const DEFAULT_EXTENSIONS: Record<ChatgptActionKind, string> = {
-  handcard: "blk_6a37db2eb2808bec14ca19e8",
   video: "blk_6a37db2eb2808bec14b0763f",
 };
 
@@ -28,10 +27,7 @@ function credentials() {
 }
 
 function expectedExtension(kind: ChatgptActionKind) {
-  const envName = kind === "handcard"
-    ? "FEISHU_CHATGPT_HANDCARD_EXTENSION_ID"
-    : "FEISHU_CHATGPT_VIDEO_EXTENSION_ID";
-  return process.env[envName]?.trim() || DEFAULT_EXTENSIONS[kind];
+  return process.env.FEISHU_CHATGPT_VIDEO_EXTENSION_ID?.trim() || DEFAULT_EXTENSIONS[kind];
 }
 
 function equalSecret(left: string, right: string) {

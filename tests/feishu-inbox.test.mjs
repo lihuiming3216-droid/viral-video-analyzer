@@ -24,7 +24,6 @@ async function fixture(t, payload = input(), state = "pending") {
     createVideo: async (_input, options) => { assert.equal(options.connection, connection); videos.push(options.id); events.push("video"); },
     saveFeishuAutomationJob: async (job, db) => { assert.equal(db, connection); bindings.push(job); events.push("binding"); },
     enqueueVideos: async ids => { events.push("enqueue"); assert.equal(tasks.get("receipt").state, "completed"); assert.deepEqual(ids, videos); },
-    handleFeishuAutomation: async () => { events.push("handcard"); return {}; },
   };
   const connection = {
     on: () => {}, removeListener: () => {},
@@ -110,17 +109,6 @@ test("a changed row is rejected before creating a video or invoking a provider",
     f.hooks.getBaseRecordFields = async () => ({...input().fields,...change});
     await f.api.runFeishuInboxKind("video");
     assert.deepEqual(f.videos, []); assert.equal(f.tasks.get("receipt").state, "failed");
-  }
-});
-
-test("unstarted handcards recover once; an interrupted handcard is paused without repeating a paid call", async t => {
-  for (const state of ["pending","running"]) {
-    const f = await fixture(t, input("handcard"), state);
-    await f.api.runFeishuInboxKind("handcard");
-    assert.equal(f.events.filter(e=>e==="handcard").length, state === "pending" ? 1 : 0);
-    assert.equal(f.tasks.get("receipt").state, state === "pending" ? "completed" : "paused");
-    await f.api.runFeishuInboxKind("handcard");
-    assert.equal(f.events.filter(e=>e==="handcard").length, state === "pending" ? 1 : 0);
   }
 });
 

@@ -35,14 +35,14 @@ test("verification reuses the image and smoke test while running regression cont
   const runs = workflow.split("\n").filter(line => line.includes("docker run"));
   assert.equal(runs.length, 3);
   assert.ok(runs.every(line => line.includes("--network none") && line.includes("--entrypoint node")));
-  assert.match(workflow, /tests\/product-doc-sync-write-protection.test.mjs/);
+  assert.match(workflow, /tests\/analysis-pipeline.test.mjs/);
   assert.match(workflow, /tests\/verification-workflow.test.mjs/);
   assert.match(workflow, /bash deploy\/smoke-test.sh "viral-video-analyzer:\$GITHUB_SHA"/);
 });
 
-test("both PID regression containers include the reviewed maintenance helpers read-only", () => {
+test("both regression paths mount the reviewed deploy helpers read-only", () => {
   for (const source of [workflow, read(".github/workflows/deploy.yml")]) {
-    const step=source.split("\n").find(line=>line.includes("docker run") && line.includes("tests/product-backfill.test.mjs"));
+    const step=source.split("\n").find(line=>line.includes("docker run") && line.includes("tests/provider-settings-ui.test.mjs"));
     assert.ok(step);
     assert.ok(step.includes('-v "$PWD/deploy:/app/deploy:ro"'));
     assert.ok(step.includes("--network none"));
@@ -72,7 +72,7 @@ test("both release paths require the download-fallback regression tests", () => 
 
 test("both release paths include the reliability audit and provider transcript regressions", () => {
   for (const text of [workflow, read(".github/workflows/deploy.yml")]) {
-    for (const file of ["reliability-audit", "tokscript-transcript-source", "feishu-docx-video-preview", "feishu-request-dedup", "feishu-inbox", "video-execution", "analysis-pipeline"]) {
+    for (const file of ["reliability-audit", "tokscript-transcript-source", "feishu-request-dedup", "feishu-inbox", "video-execution", "analysis-pipeline"]) {
       assert.ok(text.includes(`tests/${file}.test.mjs`));
     }
   }

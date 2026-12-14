@@ -7,7 +7,7 @@ import { decryptSecret } from "@/lib/crypto";
 import { createVideo, saveFeishuAutomationJob } from "@/lib/database";
 import { getChatgptFeishuClient } from "@/lib/feishu/chatgpt-app";
 import { getConnectedFeishuChannel, ensureFeishuConnection } from "@/lib/feishu/runtime";
-import { getBaseRecordFields, handleFeishuAutomation, hydrateAutomationProductFields, resolveAutomationFields } from "@/lib/feishu/automation";
+import { getBaseRecordFields, resolveAutomationFields } from "@/lib/feishu/automation";
 import { assertDeliverySource } from "@/lib/feishu/delivery-guard";
 import { findOrCreateProduct } from "@/lib/feishu/product-lookup";
 import { safeBackgroundError } from "@/lib/feishu/webhook-shared";
@@ -91,12 +91,6 @@ export async function materializeInboxVideo(connection: PoolConnection, id: stri
 }
 
 async function processTask(connection: PoolConnection, row: InboxRow) {
-  if (row.kind === "handcard" && row.state === "running") {
-    // Copy/paid requests could already have succeeded. Retain the exact input
-    // and explain the interruption rather than blindly running them again.
-    await finish(connection, row.id, "paused", "服务中断，手卡创建或资料请求结果可能已产生；请核查已有手卡和缓存后再主动提交");
-    return;
-  }
   try {
     const input = JSON.parse(decryptSecret(row.input_cipher)) as FeishuInboxInput;
     if (!input || input.kind !== row.kind || !input.appToken || !input.tableId || !input.recordId
@@ -106,17 +100,6 @@ async function processTask(connection: PoolConnection, row: InboxRow) {
       await materializeInboxVideo(connection, row.id, input);
       return;
     }
-    const client = await clientFor(input);
-    const current = resolveAutomationFields(input.fields, input.fieldMap);
-    const fields = current.productName && current.pid ? input.fields : hydrateAutomationProductFields(
-      input.fields, await getBaseRecordFields(client, input), input.fieldMap,
-    );
-    const [claimed] = await connection.execute<ResultSetHeader>("UPDATE feishu_inbox_tasks SET state='running',updated_at=? WHERE id=? AND state='pending'",
-      [new Date().toISOString(), row.id]);
-    if (!claimed.affectedRows) return;
-    const result = await handleFeishuAutomation({ client, ...input, fields, writeBack: true });
-    const error = result.productRefreshError || result.writeBackError || "";
-    await finish(connection, row.id, error ? "partial" : "completed", error ? safeBackgroundError(error) : "");
   } catch (error) {
     // Only video tasks: they make no paid or external write before
     // materialization, so reading the row again cannot repeat anything.
@@ -179,7 +162,7 @@ export async function runFeishuInboxKind(kind: FeishuInboxInput["kind"]) {
 }
 
 export async function runFeishuInboxPass() {
-  await Promise.all((["handcard", "video"] as const).map(async kind => {
+  await Promise.all((["video"] as const).map(async kind => {
     try { await runFeishuInboxKind(kind); }
     catch (error) { console.warn("[feishu-inbox] retained pending tasks", { kind, error: safeBackgroundError(error) }); }
   }));

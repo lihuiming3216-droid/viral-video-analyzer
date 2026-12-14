@@ -155,7 +155,7 @@ export default async function AdminTasksPage({
                     </span>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 10, color: "var(--text-faint)" }}>
-                    <span>{item.sourceType === "upload" ? "本地上传" : "TikTok"} · {item.analysisMode === "product_doc" ? "产品手卡模式" : item.analysisMode === "transcript_only" ? "仅口播/字幕" : "完整分析"}</span>
+                    <span>{item.sourceType === "upload" ? "本地上传" : "TikTok"} · {item.analysisMode === "product_doc" ? "历史手卡模式" : item.analysisMode === "transcript_only" ? "仅口播/字幕" : "完整分析"}</span>
                     <span style={{ fontFamily: "var(--mono)" }}>{timeAgo(item.createdAt)}</span>
                   </div>
                 </a>

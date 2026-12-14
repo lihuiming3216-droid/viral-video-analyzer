@@ -87,9 +87,6 @@ export async function analyzeVideo(videoId: string, signal?: AbortSignal, expect
   let transcript = initial.transcriptOriginal;
   let transcriptZh = String(initial.transcriptZh || "");
   let translationTask: Promise<void> | undefined;
-  const deliverProductDocument = () => import("@/lib/feishu/product-doc-sync")
-    .then(({ syncVideoToProductDocument }) => syncVideoToProductDocument(videoId))
-    .catch(() => false);
   const scheduleTranscriptTranslation = () => {
     if (translationTask) return translationTask;
     if (!transcript.trim() || transcriptZh.trim() || signal?.aborted) return Promise.resolve();
@@ -109,7 +106,6 @@ export async function analyzeVideo(videoId: string, signal?: AbortSignal, expect
       if (!latest.transcriptZh?.trim()) await updateVideo(videoId, { transcript_zh: transcriptZh });
       await recordStage("translation", "completed");
       emitVideoProgress(videoId);
-      void deliverProductDocument();
       void import("@/lib/feishu/automation")
         .then(({ deliverEarlyTranscript }) => deliverEarlyTranscript(videoId))
         .catch(() => undefined);
@@ -191,7 +187,6 @@ export async function analyzeVideo(videoId: string, signal?: AbortSignal, expect
       // without waiting for the media download or the Qwen translation.
       if (transcript.trim()) deliverTextEarly();
       void scheduleTranscriptTranslation();
-      void deliverProductDocument();
       trace.push(relativeVideoPath
         ? "TokScript：已刷新先前无效的口播响应"
         : "TokScript：视频、文案与公开数据");
@@ -234,8 +229,6 @@ export async function analyzeVideo(videoId: string, signal?: AbortSignal, expect
       deliverTextEarly();
       void scheduleTranscriptTranslation();
     }
-    // Upload the original as soon as it exists, independently of analysis.
-    void deliverProductDocument();
 
     if (!relativeVideoPath) throw new Error("没有可用的视频文件");
     if (transcriptZh.trim()) await recordStage("translation", "completed");
@@ -256,10 +249,6 @@ export async function analyzeVideo(videoId: string, signal?: AbortSignal, expect
       ...(finalTranslation ? { transcript_zh: finalTranslation } : {}),
       error_message: null,
     });
-    // Push the finished result into the matching row immediately. The periodic
-    // document scan remains only a safety net and is not the normal delivery
-    // path for newly completed videos.
-    await deliverProductDocument();
     await assertVideoAttempt(videoId, signal, expectedAttemptNumber);
     // A video created by a Feishu Base automation carries a pending job. Push
     // the compact result back to that exact record after analysis completes.
@@ -290,7 +279,6 @@ export async function analyzeVideo(videoId: string, signal?: AbortSignal, expect
         error_message: signal?.aborted ? null : userFacingAnalysisError(error),
         processing_started_at: null,
       });
-      void deliverProductDocument();
       void scheduleTranscriptTranslation().then(() => import("@/lib/feishu/automation"))
         .then(({ completeFeishuAutomation }) => completeFeishuAutomation(videoId))
         .catch(() => undefined);

@@ -6,11 +6,8 @@ import { deleteFieldMappingAction, saveFieldMappingAction, startFieldMappingFrom
 export const dynamic = "force-dynamic";
 
 const FIELD_LABELS: Record<keyof FeishuAutomationFieldMap, string> = {
-  productUrl: "产品链接",
   pid: "商品 PID",
   productName: "产品名称",
-  productDocument: "产品手卡",
-  productCardStatus: "手卡状态",
   videoUrl: "视频链接",
   analysis: "视频分析结果",
   translation: "中文翻译",

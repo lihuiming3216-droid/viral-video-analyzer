@@ -7,9 +7,9 @@ import ts from "typescript";
 const queueSource = await readFile(new URL("../lib/queue.ts", import.meta.url), "utf8");
 
 test("explicit submissions always create a fresh task for a repeated link", async () => {
-  const automation = await readFile(new URL("../lib/feishu/automation.ts", import.meta.url), "utf8");
-  assert.doesNotMatch(automation, /getVideoBySourceUrl/);
-  assert.match(automation, /createVideo/);
+  const inbox = await readFile(new URL("../lib/feishu/inbox.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(inbox, /getVideoBySourceUrl/);
+  assert.match(inbox, /createVideo/);
 });
 
 test("MySQL permits independent repeated links and preserves attempts and per-row deliveries", async t => {

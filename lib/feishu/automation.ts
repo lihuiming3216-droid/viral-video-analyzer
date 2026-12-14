@@ -5,31 +5,24 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  blockFeishuAutomationJob, createProduct, createVideo,
+  blockFeishuAutomationJob,
   deleteFeishuAutomationJob, getFeishuAutomationJobs,
-  getFeishuFieldMapping, getFeishuProductCardMapping, getProduct, getProductByPid, getVideo,
+  getVideo,
   incrementFeishuAutomationJobAttempts,
-  listFeishuAutomationJobVideoIds, listVideoStages, saveFeishuAutomationJob, updateProduct,
-  upsertFeishuProductCardMapping,
+  listFeishuAutomationJobVideoIds, listVideoStages,
   type FeishuAutomationJob,
 } from "@/lib/database";
 import { ensureFeishuConnection, getChatgptFeishuClient, getConnectedFeishuChannel } from "@/lib/feishu/runtime";
-import { ensureProductCardByPid, syncProductCardManagedFields } from "@/lib/feishu/document";
 import { uploadBaseAttachment } from "@/lib/feishu/media-upload";
-import { enqueueVideos } from "@/lib/queue";
 import { transcribeMediaWithQwen, translateSegmentsWithQwen } from "@/lib/providers/qwen";
 import { fetchTikTok } from "@/lib/providers/tokscript";
 import { buildBilingualSrt, buildTimestampedText, generateBilingualSubtitleFile, type TranscriptSegment } from "@/lib/subtitle";
 import { resolveMediaPath } from "@/lib/video-processing";
 import { assertDeliveryFields, assertDeliverySource, emptyFieldPatch, fieldHasContent, permanentDeliveryFailure } from "@/lib/feishu/delivery-guard";
-import { CATALOG_PENDING_TEXT, catalogError, catalogFields, isMissingCatalogText, pendingCatalogCardInput, type CatalogSourceMetadata } from "@/lib/products/catalog-types";
 
 export interface FeishuAutomationFieldMap {
-  productUrl: string;
   pid: string;
   productName: string;
-  productDocument: string;
-  productCardStatus: string;
   videoUrl: string;
   analysis: string;
   translation: string;
@@ -43,11 +36,8 @@ export interface FeishuAutomationFieldMap {
 }
 
 export const defaultFeishuAutomationFieldMap: FeishuAutomationFieldMap = {
-  productUrl: "产品链接",
   pid: "商品ID",
   productName: "产品名称",
-  productDocument: "产品手卡",
-  productCardStatus: "手卡状态",
   videoUrl: "视频链接",
   analysis: "视频分析",
   translation: "中文翻译",
@@ -81,22 +71,17 @@ async function withAutomationLock<T>(key: string, operation: () => Promise<T> | 
   }
 }
 
-function withProductIdentityLock<T>(pid: string, operation: () => Promise<T> | T) {
-  return withAutomationLock(`product:${pid}`, operation);
-}
-
-export function withProductCardRecordLock<T>(
+export function withBaseRecordLock<T>(
   input: { appToken: string; tableId: string; recordId: string },
   operation: () => Promise<T> | T,
 ) {
-  // Serialize repeated clicks for one Base row. Document creation itself also
-  // holds a PID lock so different rows with the same PID share one card.
+  // Serialize deliveries for one Base row.
   const stableKey = JSON.stringify([
     input.appToken.trim(),
     input.tableId.trim(),
     input.recordId.trim(),
   ]);
-  return withAutomationLock(`product-card-record:${stableKey}`, operation);
+  return withAutomationLock(`base-record:${stableKey}`, operation);
 }
 
 function text(value: unknown): string {
@@ -169,46 +154,18 @@ export function resolveAutomationFields(
   extraAliases: FeishuAutomationFieldAliases = {},
 ) {
   const map = { ...defaultFeishuAutomationFieldMap, ...inputMap };
-  const productUrl = urlField(fields, map.productUrl, ["商品链接", "产品链接", ...(extraAliases.productUrl || [])]);
   // 新人组任务安排表用的字段名是"产品id"（小写 id，不带空格）——审计报告技术债第4条确认的缺口，直接补齐。
   const suppliedPid = field(fields, map.pid, ["PID", "pid", "商品ID/PID", "产品id", "产品ID", ...(extraAliases.pid || [])], pidText);
-  const documentField = inputMap.productDocument
-    ?? ("产品手卡" in fields ? "产品手卡" : "产品文档" in fields ? "产品文档" : map.productDocument);
   return {
-    map: { ...map, productDocument: documentField },
-    // Product-link analysis is disabled. The explicit Base PID is the only
-    // document identity; a number found inside an unrelated URL is never used.
-    productUrl,
+    map,
     pid: suppliedPid,
     suppliedPid,
     productName: field(fields, map.productName, ["商品名称", "产品名", "productName", "product_name", ...(extraAliases.productName || [])]),
-    productDocument: urlField(fields, documentField, [map.productDocument, "产品手卡", "产品文档", ...(extraAliases.productDocument || [])]),
     videoUrl: urlField(fields, map.videoUrl, ["样片链接", "视频链接", ...(extraAliases.videoUrl || [])]),
     analysis: field(fields, map.analysis),
     translation: field(fields, map.translation),
     status: field(fields, map.status),
   };
-}
-
-/**
- * Fill only the product-card inputs that an older Feishu button payload may
- * omit. Never merge the whole live Base row: doing so could accidentally send
- * an unrelated sample-video field through the video-analysis branch.
- */
-export function hydrateAutomationProductFields(
-  fields: Record<string, unknown>,
-  latestFields: Record<string, unknown>,
-  inputMap: Partial<FeishuAutomationFieldMap> = {},
-) {
-  const current = resolveAutomationFields(fields, inputMap);
-  const latest = resolveAutomationFields(latestFields, inputMap);
-  const hydrated = { ...fields };
-  if (!current.productName && latest.productName) hydrated[current.map.productName] = latest.productName;
-  if (!current.pid && latest.pid) hydrated[current.map.pid] = latest.pid;
-  if (!current.productDocument && latest.productDocument) {
-    hydrated[current.map.productDocument] = latest.productDocument;
-  }
-  return hydrated;
 }
 
 /**
@@ -279,11 +236,8 @@ export async function listBitableTableFieldNames(
 }
 
 const automationFieldCandidates: Record<keyof FeishuAutomationFieldMap, string[]> = {
-  productUrl: ["产品链接", "商品链接"],
   pid: ["商品ID", "PID", "pid", "商品ID/PID", "产品id", "产品ID"],
   productName: ["产品名称", "商品名称", "产品名"],
-  productDocument: ["产品手卡", "产品文档"],
-  productCardStatus: ["手卡状态"],
   videoUrl: ["视频链接", "样片链接"],
   analysis: ["视频分析"],
   translation: ["中文翻译"],
@@ -518,22 +472,6 @@ export async function runSubtitleBridgeLinkSubtitle(input: {
   }
 }
 
-export async function updateProductCardStatus(input: {
-  client: Client;
-  appToken: string;
-  tableId: string;
-  recordId: string;
-  status: string;
-  fieldName?: string;
-}) {
-  await patchBaseRecord(input.client, {
-    appToken: input.appToken,
-    tableId: input.tableId,
-    recordId: input.recordId,
-    fields: { [input.fieldName?.trim() || "手卡状态"]: input.status.slice(0, 500) },
-  });
-}
-
 /** Pull Feishu's own {code,msg} validation body out of an Axios error, when present. */
 function feishuApiErrorDetail(error: unknown): unknown {
   if (error && typeof error === "object" && "response" in error) {
@@ -579,7 +517,7 @@ export async function deliverEarlyTranscript(videoId: string) {
       if (!Object.keys(fields).length) continue;
       try {
         const client = await automationJobClient(job);
-        await withProductCardRecordLock(job, () => patchEmptyDeliveryFields(client, job, video.sourceUrl, map, fields, attemptNumber));
+        await withBaseRecordLock(job, () => patchEmptyDeliveryFields(client, job, video.sourceUrl, map, fields, attemptNumber));
       } catch (error) {
         if (await pausePermanentDelivery(job, error)) continue;
         console.warn(`[feishu-automation] 提前写回口播失败 video=${videoId} record=${job.recordId}: ${safeAutomationFailure(feishuApiErrorDetail(error))}`);
@@ -596,14 +534,13 @@ export async function completeFeishuAutomation(videoId: string) {
   const video = await getVideo(videoId);
   if (!jobs.length || !video || !["completed", "failed", "stopped"].includes(video.status)) return false;
   const attemptNumber = video.attemptCount;
-  const product = await getProduct(video.productId);
   try {
     let allDelivered = true;
     for (const job of jobs) {
       if (job.blockedReason || (job.nextRetryAt && job.nextRetryAt > new Date().toISOString())) { allDelivered = false; continue; }
       try {
         const client = await automationJobClient(job);
-        const delivered = await withProductCardRecordLock(job, async () => {
+        const delivered = await withBaseRecordLock(job, async () => {
           // Re-read after acquiring the row lock. A newer click transactionally
           // removes this job, so an older completion can never overwrite it.
           const currentJobs = await getFeishuAutomationJobs(videoId);
@@ -614,18 +551,13 @@ export async function completeFeishuAutomation(videoId: string) {
           ));
           if (!current) return true;
           if (current.blockedReason || (current.nextRetryAt && current.nextRetryAt > new Date().toISOString())) return false;
-          const productCardMapping = await getFeishuProductCardMapping({
-            appToken: current.appToken,
-            tableId: current.tableId,
-            recordId: current.recordId,
-          });
           const map = { ...defaultFeishuAutomationFieldMap, ...current.fieldMap };
           const latest = await currentDeliveryRow(client, current, video.sourceUrl, map, attemptNumber);
           if (!latest) return true;
           // Validate real columns before an upload or subtitle-model request.
           // Input-only/card-button fields are deliberately outside this list.
           const outputNames = [map.status, map.translation, map.transcript, map.videoFile,
-            map.productDocument, map.linkedSubtitle, map.timestampedTranscript, map.timestampedTranslation];
+            map.linkedSubtitle, map.timestampedTranscript, map.timestampedTranslation];
           assertDeliveryFields(await listBitableTableFieldNames(current, client), outputNames);
           const fields: Record<string, unknown> = {};
           let filePending = false;
@@ -652,8 +584,6 @@ export async function completeFeishuAutomation(videoId: string) {
             // old cached result into the analysis field; files/text are independent.
             if (video.transcriptZh) setMappedField(fields, map.translation, video.transcriptZh);
             setMappedField(fields, map.transcript, video.transcriptOriginal || "");
-            const mappedDocumentUrl = productCardMapping?.documentUrl || product?.documentUrl;
-            if (mappedDocumentUrl) setMappedField(fields, map.productDocument, mappedDocumentUrl);
             const wantsSubtitleFields = [map.linkedSubtitle, map.timestampedTranscript, map.timestampedTranslation]
               .some(name => name && !fieldHasContent(latest[name]));
             // Every failed delivery pass calls this again — without a cap, a
@@ -803,301 +733,4 @@ export function startFeishuAutomationDeliveryWorker() {
     automationDeliveryWorkerInterval(),
   );
   automationDeliveryWorkerState.__feishuAutomationDeliveryTimer.unref();
-}
-
-type FeishuAutomationInput = {
-  client: Client;
-  appToken: string;
-  tableId: string;
-  recordId: string;
-  fields: Record<string, unknown>;
-  fieldMap?: Partial<FeishuAutomationFieldMap>;
-  writeBack?: boolean;
-};
-
-export class HandcardSourceChangedError extends Error {
-  constructor() {
-    super("该行商品 PID 已变化，已停止旧手卡任务回填");
-    this.name = "HandcardSourceChangedError";
-  }
-}
-
-export async function handleFeishuAutomation(input: FeishuAutomationInput) {
-  return withProductCardRecordLock(input, () => handleFeishuAutomationUnlocked(input));
-}
-
-async function handleFeishuAutomationUnlocked(input: FeishuAutomationInput) {
-  // 运维后台"字段映射"页面按 appToken:tableId 存的覆盖配置——不存在时完全不影响现有硬编码默认值。
-  const scopeKey = `${input.appToken}:${input.tableId}`;
-  const storedMapping = await getFeishuFieldMapping(scopeKey);
-  const mergedFieldMap = { ...storedMapping?.fieldMap, ...input.fieldMap };
-  const resolved = resolveAutomationFields(input.fields, mergedFieldMap, storedMapping?.aliases);
-  const patch: Record<string, unknown> = {};
-  const pendingPatch: Record<string, unknown> = {};
-  const writeBack = input.writeBack === true;
-  let documentUrl = "";
-  let writeBackError = "";
-  const writeBackFailures = new Map<string, string>();
-  let productRefreshError = "";
-  let productCardWarning = "";
-  let productCardStatus = "";
-  let catalogMetadata: CatalogSourceMetadata | null = null;
-  let product = null as Awaited<ReturnType<typeof getProductByPid>>;
-
-  const assertCurrentPid = async () => {
-    if (!writeBack) return;
-    const latest = await getBaseRecordFields(input.client, input);
-    const pid = resolveAutomationFields(latest, mergedFieldMap, storedMapping?.aliases).pid;
-    if (pid !== resolved.pid) throw new HandcardSourceChangedError();
-  };
-
-  const queuePatch = (fields: Record<string, unknown>) => {
-    Object.assign(patch, fields);
-    Object.assign(pendingPatch, fields);
-  };
-  const queueMappedPatch = (fieldName: string, value: unknown) => {
-    if (fieldName) queuePatch({ [fieldName]: value });
-  };
-  const flushPatch = async () => {
-    if (!writeBack || !Object.keys(pendingPatch).length) return;
-    const snapshot = Object.entries(pendingPatch);
-    for (const [key, value] of snapshot) {
-      try {
-        await assertCurrentPid();
-        await patchBaseRecord(input.client, {
-          appToken: input.appToken,
-          tableId: input.tableId,
-          recordId: input.recordId,
-          fields: { [key]: value },
-        });
-        if (pendingPatch[key] === value) delete pendingPatch[key];
-        writeBackFailures.delete(key);
-      } catch (error) {
-        if (error instanceof HandcardSourceChangedError) throw error;
-        writeBackFailures.set(key, safeAutomationFailure(error));
-      }
-    }
-    writeBackError = [...writeBackFailures.entries()]
-      .map(([fieldName, message]) => `${fieldName}：${message}`)
-      .join("；")
-      .slice(0, 500);
-  };
-
-  const mappingKey = {
-    appToken: input.appToken,
-    tableId: input.tableId,
-    recordId: input.recordId,
-  };
-  const effectivePid = resolved.pid.trim();
-  let effectiveName = resolved.productName.trim();
-  if (!effectivePid) throw new Error("缺少商品 PID，无法按“产品名称_PID”命名手卡");
-  if (!/^\d{6,30}$/.test(effectivePid)) throw new Error("商品 PID 格式不正确，必须为 6–30 位数字");
-  await assertCurrentPid();
-  if (!effectiveName) {
-    try {
-      const { getProductNameByPid } = await import("@/lib/products/catalog");
-      effectiveName = await getProductNameByPid(effectivePid);
-    } catch (error) {
-      throw new Error(`无法自动获取产品名称：${catalogError(error)}；可在表格补填产品名称后再点击`);
-    }
-    await assertCurrentPid();
-  }
-  // This optional display link is never crawled or used to establish identity.
-  const effectiveProductUrl = resolved.productUrl || `https://shop.tiktok.com/us/pdp/${effectivePid}?source=anchor`;
-  // Only an explicit Feishu button click reaches this handler. The product
-  // folder and exact `_PID` title suffix are authoritative; row fields and
-  // cached mappings never select or create a document.
-  const shell = await ensureProductCardByPid(input.client, {
-    name: effectiveName,
-    pid: effectivePid,
-  });
-  documentUrl = shell.documentUrl;
-  // Deliver the card before any paid/slow operation. A failed analysis must
-  // never prevent staff from opening or editing the successfully created card.
-  queueMappedPatch(resolved.map.productDocument, shell.documentUrl);
-  queueMappedPatch(resolved.map.productCardStatus, "手卡已就绪，正在整理商品资料");
-  await flushPatch();
-
-  productCardWarning = [shell.permissionWarning, shell.ownershipWarning]
-    .filter(Boolean)
-    .map((warning) => safeAutomationFailure(warning))
-    .join("；");
-
-  try {
-    const preflight = await syncProductCardManagedFields(input.client, {
-      documentId: shell.documentId, mode: "verified-basic", preflightOnly: true, protectRevision: true,
-    });
-    if (preflight.duplicateLabels.length) throw new Error(`模板字段重复：${preflight.duplicateLabels.join("、")}`);
-    if (preflight.currentValues["商品ID"] && preflight.currentValues["商品ID"] !== effectivePid) {
-      throw new Error("手卡正文中的商品 ID 与当前 PID 不一致，请先核对手卡");
-    }
-    // The live template intentionally carries the name in its document title,
-    // not a second 商品名称 row. Keep that user-authored layout unchanged.
-    const missingTemplateLabels = preflight.missingLabels.filter(label => label !== "商品名称");
-    if (missingTemplateLabels.length) productCardWarning = [productCardWarning,
-      `模板缺少字段：${missingTemplateLabels.join("、")}`].filter(Boolean).join("；");
-    if (!Object.values(catalogFields).some(label => !preflight.missingLabels.includes(label))) {
-      throw new Error("模板没有可填写的商品资料字段，未请求收费接口");
-    }
-    await syncProductCardManagedFields(input.client, {
-      documentId: shell.documentId, mode: "identity", name: effectiveName,
-      productUrl: effectiveProductUrl, pid: effectivePid,
-      expectedValues: preflight.currentValues, protectRevision: true,
-    });
-    const emptyLabels = Object.values(catalogFields).filter(label =>
-      !preflight.missingLabels.includes(label) && isMissingCatalogText(preflight.currentValues[label]));
-    let verified = preflight;
-    if (!emptyLabels.length) {
-      productCardStatus = "手卡已就绪，已有基础资料已保留；需要替换请使用刷新基础资料";
-    } else {
-      const { getProductCatalog, getProductMetadataByPid } = await import("@/lib/products/catalog");
-      await assertCurrentPid();
-      const catalog = await getProductCatalog(effectivePid);
-      catalogMetadata = await getProductMetadataByPid(effectivePid);
-      await assertCurrentPid();
-      const fieldText = (key: keyof typeof catalogFields) => catalog.fields[key].basis === "missing"
-        || isMissingCatalogText(catalog.fields[key].text) ? CATALOG_PENDING_TEXT : catalog.fields[key].text;
-      const synced = await syncProductCardManagedFields(input.client, {
-        documentId: shell.documentId, mode: "verified-basic", derivedOnly: true, fillEmptyOnly: true,
-        sku: fieldText("sku"), coreFunctions: fieldText("coreFunctions") ? [fieldText("coreFunctions")!] : undefined,
-        productParameters: fieldText("productParameters"), usageMethod: fieldText("usageMethod"),
-        audience: fieldText("audience"), scenes: fieldText("scenes"),
-        shopName: catalogMetadata?.shopName || "",
-        mainImageUrl: catalogMetadata?.mainImageUrls[0] || "",
-        expectedValues: preflight.currentValues, preserveExistingOnMissing: true, protectRevision: true,
-      });
-      const missing = Object.entries(catalog.fields).filter(([key, fact]) => fact.basis === "missing"
-        && emptyLabels.includes(catalogFields[key as keyof typeof catalogFields]))
-        .map(([key]) => catalogFields[key as keyof typeof catalogFields]);
-      productCardWarning = [productCardWarning, ...catalog.warnings,
-        missing.length ? `资料未提供：${missing.join("、")}；已有内容保留` : "",
-        synced.skippedLabels.length ? `填写期间被修改，已保留：${synced.skippedLabels.join("、")}` : "",
-        synced.missingLabels.length ? `无法定位字段：${synced.missingLabels.join("、")}` : "",
-      ].filter(Boolean).join("；");
-      productCardStatus = "手卡空白基础资料已补录，已有内容保留";
-      // A successful PATCH is not the final acceptance criterion. Confirm all
-      // six visible basic fields at the current revision, not just AI output.
-      verified = await syncProductCardManagedFields(input.client, {
-        documentId: shell.documentId, mode: "verified-basic", preflightOnly: true, protectRevision: true,
-      });
-    }
-    if (verified.currentValues["商品ID"] !== effectivePid) throw new Error("手卡正文中的商品 ID 与当前 PID 不一致，请先核对手卡");
-    const incomplete = Object.values(catalogFields).filter(label => verified.missingLabels.includes(label)
-      || isMissingCatalogText(verified.currentValues[label]));
-    if (incomplete.length) {
-      productRefreshError = `基础资料待补齐：${incomplete.join("、")}`;
-      productCardStatus = `手卡链接已回填，${productRefreshError}；已有内容保留`;
-    }
-  } catch (error) {
-    // Do not expose provider bodies, signed URLs or credentials in logs/status.
-    if (error instanceof HandcardSourceChangedError) throw error;
-    productRefreshError = error instanceof Error && /^(模板|手卡正文|产品手卡模板|飞书没有返回)/.test(error.message)
-      ? error.message.slice(0, 300) : catalogError(error);
-    // Source outages leave a reusable placeholder, never a fake product fact
-    // or a notification. Recheck identity and revision before touching blanks.
-    try {
-      await assertCurrentPid();
-      const latest = await syncProductCardManagedFields(input.client, {
-        documentId: shell.documentId, mode: "verified-basic", preflightOnly: true, protectRevision: true,
-      });
-      if (!latest.duplicateLabels.length && latest.currentValues["商品ID"] === effectivePid) {
-        await syncProductCardManagedFields(input.client, {
-          documentId: shell.documentId, mode: "verified-basic", derivedOnly: true, fillEmptyOnly: true,
-          ...pendingCatalogCardInput(latest.currentValues, latest.missingLabels),
-          expectedValues: latest.currentValues, preserveExistingOnMissing: true, protectRevision: true,
-        });
-      }
-    } catch (pendingError) {
-      if (pendingError instanceof HandcardSourceChangedError) throw pendingError;
-      productRefreshError += `；待补齐标记写入未完成：${safeAutomationFailure(pendingError)}`;
-    }
-    productCardStatus = "手卡已就绪，基础资料待补齐；已有内容保留";
-  }
-
-  product = await withProductIdentityLock(effectivePid, async () => {
-    const current = await getProductByPid(effectivePid);
-    if (current) {
-      return (await updateProduct(current.id, {
-        name: effectiveName,
-        pid: effectivePid,
-        productUrl: effectiveProductUrl,
-        documentId: shell.documentId,
-        documentUrl: shell.documentUrl,
-        ...(catalogMetadata?.title ? { sourceTitle: catalogMetadata.title } : {}),
-        ...(catalogMetadata?.description ? { sourceDescription: catalogMetadata.description } : {}),
-        ...(catalogMetadata?.mainImageUrls.length ? { sourceImageUrls: catalogMetadata.mainImageUrls } : {}),
-      })) || current;
-    }
-    return createProduct({
-      name: effectiveName,
-      pid: effectivePid,
-      productUrl: effectiveProductUrl,
-      documentId: shell.documentId,
-      documentUrl: shell.documentUrl,
-      sourceTitle: catalogMetadata?.title || "",
-      sourceDescription: catalogMetadata?.description || "",
-      sourceImageUrls: catalogMetadata?.mainImageUrls || [],
-    });
-  });
-  if (!product) throw new Error("创建产品档案失败");
-
-  await assertCurrentPid();
-  await upsertFeishuProductCardMapping({
-    ...mappingKey,
-    productId: product.id,
-    documentId: shell.documentId,
-    documentUrl: shell.documentUrl,
-    lastProductPid: effectivePid,
-    lastProductUrl: effectiveProductUrl,
-    lastProductName: effectiveName,
-    managedProductPid: "",
-  });
-
-  if (productCardWarning) productCardStatus = `${productCardStatus}；提示：${productCardWarning}`.slice(0, 500);
-  // Give the critical document-link field one final independent attempt before
-  // publishing the terminal status. Never tell the user "已完成" while the row
-  // still has no hand-card link, even if parsing and document sync succeeded.
-  await flushPatch();
-  const documentWriteFailure = writeBackFailures.get(resolved.map.productDocument);
-  if (writeBack && documentWriteFailure) {
-    productCardStatus = `手卡已创建，但表格手卡链接回写待重试：${documentWriteFailure}`.slice(0, 500);
-  }
-  queueMappedPatch(resolved.map.productCardStatus, productCardStatus);
-
-  if (resolved.videoUrl) {
-    const targetProduct = product || await getProductByPid(resolved.pid) || await getProduct("system-unclassified");
-    if (!targetProduct) throw new Error("无法找到可归档视频的产品档案");
-    const video = await createVideo({
-      productId: targetProduct.id,
-      sourceType: "tiktok",
-      sourceUrl: resolved.videoUrl,
-      title: effectiveName ? `${effectiveName}样片` : "飞书自动化样片",
-      analysisMode: "product_doc",
-    });
-    if (writeBack) {
-      await saveFeishuAutomationJob({
-        videoId: video.id,
-        appToken: input.appToken,
-        tableId: input.tableId,
-        recordId: input.recordId,
-        fieldMap: resolved.map,
-      });
-    }
-    await enqueueVideos([video.id]);
-    queueMappedPatch(resolved.map.status, "排队中");
-  }
-
-  await flushPatch();
-  return {
-    ...resolved,
-    productName: effectiveName,
-    pid: effectivePid,
-    patch,
-    documentUrl,
-    documentReady: true,
-    productCardStatus,
-    productCardWarning,
-    productRefreshError,
-    writeBackError,
-  };
 }

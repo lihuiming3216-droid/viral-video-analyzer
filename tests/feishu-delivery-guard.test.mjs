@@ -53,7 +53,6 @@ async function fixture() {
     getVideo: () => video,
     listVideoStages: async () => [],
     getProduct: () => ({ id: "product" }),
-    getFeishuProductCardMapping: () => null,
     listFeishuAutomationJobVideoIds: () => pending && !job.blockedReason ? ["video"] : [],
     blockFeishuAutomationJob: (_job, reason, message) => { job.blockedReason = reason; blocks.push({ reason, message }); },
     incrementFeishuAutomationJobAttempts: () => { job.attempts++; },
@@ -259,11 +258,6 @@ test("a failed transcript-only task can still deliver its file without any video
   assert.equal(await f.automation.completeFeishuAutomation("video"),false);
   assert.equal(f.job.blockedReason,"transcript_failed"); assert.equal(f.row.原口播,"");
   assert.deepEqual(f.row.文件,[{file_token:"uploaded"}]); assert.equal(f.row.中文翻译,"");
-});
-
-test("explicitly skipped product-document mapping never falls back to a nonexistent column", async () => {
-  const f = await fixture();
-  assert.equal(f.automation.resolveAutomationFields({}, { productDocument: "" }).map.productDocument, "");
 });
 
 test("a task-table delivery binding is saved before its analysis can start", async () => {

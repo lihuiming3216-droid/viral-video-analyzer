@@ -41,7 +41,7 @@ const hooks = new Proxy({}, { get: (_target, name) => {
     if (name === "getVideo")
       return (...args) => { const v = h.getVideo?.(...args); return v ? { transcriptOriginal: "", transcriptSegments: [], attemptCount: 0, analysisMode: v.status === "failed" ? "product_doc" : "full", ...v } : null; };
     if (name === "getFeishuAutomationJobs")
-      return (...args) => (h.getFeishuAutomationJobs?.(...args) || []).map(job => ({ ...job, attempts: job.attempts || 0, fieldMap: { ...Object.fromEntries(Object.keys(automation.defaultFeishuAutomationFieldMap).map(k => [k, ""])), status: "分析状态", productDocument: "产品手卡", analysis: "视频分析", translation: h.getVideo?.(job.videoId)?.transcriptZh ? "中文翻译" : "", ...job.fieldMap } }));
+      return (...args) => (h.getFeishuAutomationJobs?.(...args) || []).map(job => ({ ...job, attempts: job.attempts || 0, fieldMap: { ...Object.fromEntries(Object.keys(automation.defaultFeishuAutomationFieldMap).map(k => [k, ""])), status: "分析状态", analysis: "视频分析", translation: h.getVideo?.(job.videoId)?.transcriptZh ? "中文翻译" : "", ...job.fieldMap } }));
     if (name === "getConnectedFeishuChannel")
       return () => {
         const channel = h.getConnectedFeishuChannel?.();
@@ -53,8 +53,6 @@ const hooks = new Proxy({}, { get: (_target, name) => {
               return channel.rawClient.request(req);
             } } } : null;
       };
-    if (name === "getFeishuProductCardMapping")
-      return h[name] || (() => null);
     if (name === "incrementFeishuAutomationJobAttempts")
       return () => { };
     if (name === "listVideoStages")
@@ -82,10 +80,6 @@ test("completion retries each Base delivery and deletes successful rows independ
     getVideo: () => ({
       id: "video-1", productId: "product-1", status: "completed", transcriptZh: "中文翻译", errorMessage: null,
     }),
-    getProduct: () => ({ id: "product-1", documentUrl: "https://feishu.cn/docx/product-document" }),
-    getFeishuProductCardMapping: ({ recordId }) => ({
-      documentUrl: `https://feishu.cn/docx/${recordId}`,
-    }),
     getConnectedFeishuChannel: () => ({
       rawClient: {
         request: async ({ url, data }) => {
@@ -106,8 +100,6 @@ test("completion retries each Base delivery and deletes successful rows independ
   assert.equal(attempts.get("record-a"), 3);
   assert.equal(attempts.get("record-b"), 1);
   assert.equal(pending.size, 0);
-  assert.equal(writes.find((write) => write.recordId === "record-a").fields.产品手卡, "https://feishu.cn/docx/record-a");
-  assert.equal(writes.find((write) => write.recordId === "record-b").fields.产品手卡, "https://feishu.cn/docx/record-b");
 });
 test("a superseded Base-row job is rechecked under the row lock and never written", async () => {
   let reads = 0;
@@ -138,7 +130,6 @@ test("the worker redelivers an exhausted terminal job on its later startup pass"
     listFeishuAutomationJobVideoIds: () => pending.size ? ["video-1"] : [],
     getVideo: () => ({ id: "video-1", productId: "product-1", status: "completed", transcriptZh: "", errorMessage: null }),
     getProduct: () => ({ id: "product-1", documentUrl: null }),
-    getFeishuProductCardMapping: () => null,
     getConnectedFeishuChannel: () => ({
       rawClient: {
         request: async ({ url }) => {
@@ -212,8 +203,6 @@ test("a delivery pass scans persisted jobs but skips videos that are not termina
       : videoId === "active-video"
         ? { id: videoId, productId: "product-1", status: "processing", transcriptZh: "", errorMessage: null }
         : null,
-    getProduct: () => null,
-    getFeishuProductCardMapping: () => null,
     getConnectedFeishuChannel: () => ({
       rawClient: { request: async ({ url }) => { calls.push(url); return { code: 0 }; } },
     }),
@@ -225,7 +214,7 @@ test("a delivery pass scans persisted jobs but skips videos that are not termina
   assert.equal(pending.has("terminal-row"), false);
   assert.equal(pending.has("active-row"), true, "a processing video must remain pending for a later scan");
 });
-test("failed handcard delivery never writes an analysis error or provider credentials to Base", async () => {
+test("failed delivery never writes an analysis error or provider credentials to Base", async () => {
   const pending = new Map([["record-a", delivery("record-a")]]);
   let writtenFields;
   globalThis.__feishuVideoDeliveryTestHooks = {
@@ -237,8 +226,6 @@ test("failed handcard delivery never writes an analysis error or provider creden
       transcriptZh: "",
       errorMessage: "upstream Authorization: Bearer sk-secret-value api_key=also-secret",
     }),
-    getProduct: () => null,
-    getFeishuProductCardMapping: () => null,
     getConnectedFeishuChannel: () => ({
       rawClient: { request: async ({ data }) => { writtenFields = data.fields; return { code: 0 }; } },
     }),
